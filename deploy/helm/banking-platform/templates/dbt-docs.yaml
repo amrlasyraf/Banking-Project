@@ -1,0 +1,65 @@
+{{- if .Values.dbtDocs.enabled }}
+# Serves the dbt documentation and lineage site that the transform DAG generates.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dbt-docs
+  labels:
+    {{- include "bankingPlatform.labels" . | nindent 4 }}
+    {{- include "bankingPlatform.selector" "dbt-docs" | nindent 4 }}
+spec:
+  selector:
+    {{- include "bankingPlatform.selector" "dbt-docs" | nindent 4 }}
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dbt-docs
+  labels:
+    {{- include "bankingPlatform.labels" . | nindent 4 }}
+    {{- include "bankingPlatform.selector" "dbt-docs" | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "bankingPlatform.selector" "dbt-docs" | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bankingPlatform.labels" . | nindent 8 }}
+        {{- include "bankingPlatform.selector" "dbt-docs" | nindent 8 }}
+    spec:
+      # No service-link variables (such as PLATFORM_DB_PORT=tcp://...), which clash with our settings.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 50000
+        runAsGroup: 0
+      containers:
+        - name: dbt-docs
+          image: {{ .Values.images.pipeline }}
+          imagePullPolicy: {{ .Values.images.localPullPolicy }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - mkdir -p /opt/airflow/state/dbt-target && exec /opt/pipeline-venv/bin/python -m http.server 8081 --directory /opt/airflow/state/dbt-target
+          ports:
+            - name: http
+              containerPort: 8081
+          readinessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources.small | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: /opt/airflow/state
+              readOnly: false
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: banking-pipeline-state
+{{- end }}

@@ -1,0 +1,44 @@
+# Pipeline settings that are not secret. Airflow pods read these through the Airflow chart's
+# extraEnvFrom, so tasks see the same variables as in docker-compose.yml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: banking-pipeline-config
+  labels:
+    {{- include "bankingPlatform.labels" . | nindent 4 }}
+data:
+  S3_ENDPOINT: http://seaweedfs:8333
+  S3_REGION: {{ .Values.pipeline.s3Region | quote }}
+  S3_BUCKET: {{ .Values.pipeline.s3Bucket | quote }}
+  # Ports are set explicitly: Kubernetes adds PLATFORM_DB_PORT=tcp://... for the platform-db
+  # Service to every pod, which would clash with this setting. Values set here take precedence.
+  PLATFORM_DB_HOST: platform-db
+  PLATFORM_DB_PORT: "5432"
+  SOURCE_DB_HOST: source-db
+  SOURCE_DB_PORT: "5432"
+  SOURCE_DB_NAME: {{ .Values.pipeline.sourceDbName | quote }}
+  HISTORY_DAYS: {{ .Values.pipeline.historyDays | quote }}
+  EXTRACT_OVERLAP_MINUTES: {{ .Values.pipeline.extractOverlapMinutes | quote }}
+  BNM_BASE_URL: {{ .Values.pipeline.bnmBaseUrl | quote }}
+  FX_CURRENCIES: {{ .Values.pipeline.fxCurrencies | quote }}
+  ICEBERG_SNAPSHOT_RETENTION_DAYS: {{ .Values.pipeline.snapshotRetentionDays | quote }}
+  BATCH_INTERVAL: {{ .Values.pipeline.batchInterval | quote }}
+  DUCKDB_PATH: /opt/airflow/state/warehouse.duckdb
+  DBT_PROJECT_DIR: /opt/airflow/dbt
+  DBT_PROFILES_DIR: /opt/airflow/dbt
+  DBT_TARGET_PATH: /opt/airflow/state/dbt-target
+  DBT_LOG_PATH: /opt/airflow/state/dbt-logs
+  PYTHONPATH: /opt/airflow/src
+  TZ: Asia/Kuala_Lumpur
+---
+# Init files for the databases and SeaweedFS. deploy.sh fills them from docker/ with --set-file.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: banking-init-files
+  labels:
+    {{- include "bankingPlatform.labels" . | nindent 4 }}
+data:
+  01-databases.sql: {{ required "initFiles.platformDbSql is required (see deploy.sh)" .Values.initFiles.platformDbSql | quote }}
+  01-schema.sql: {{ required "initFiles.sourceDbSql is required (see deploy.sh)" .Values.initFiles.sourceDbSql | quote }}
+  start.sh: {{ required "initFiles.seaweedfsStart is required (see deploy.sh)" .Values.initFiles.seaweedfsStart | quote }}

@@ -1,0 +1,9 @@
+apiVersion: v2
+name: banking-platform
+description: >-
+  Platform services for the banking pipeline on Kubernetes: the simulated core-banking
+  database and producer, the platform database, SeaweedFS object storage, one-time setup
+  and the dbt docs site. Airflow itself is installed with the official Apache Airflow chart.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

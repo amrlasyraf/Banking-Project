@@ -1,0 +1,14 @@
+# Keeps the Docker build context to what the images need: no private notes, history or build output.
+.git
+.github
+_local
+.env
+.env.*
+data
+logs
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+dbt/target
+dbt/logs
+dbt/ci/build

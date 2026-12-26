@@ -1,0 +1,249 @@
+# Local platform for the banking pipeline. Start it with: docker compose up -d --build
+# Every setting has a default, so no .env file is needed. See .env.example to override.
+name: banking-lakehouse
+
+x-pipeline-env: &pipeline-env
+  S3_ENDPOINT: http://seaweedfs:8333
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_BUCKET: ${S3_BUCKET:-lakehouse}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-pipeline-local}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-pipeline-local-secret}
+  S3_ANALYST_ACCESS_KEY: ${S3_ANALYST_ACCESS_KEY:-analyst-local}
+  S3_ANALYST_SECRET_KEY: ${S3_ANALYST_SECRET_KEY:-analyst-local-secret}
+  PLATFORM_DB_HOST: platform-db
+  PLATFORM_DB_USER: ${PLATFORM_DB_USER:-platform}
+  PLATFORM_DB_PASSWORD: ${PLATFORM_DB_PASSWORD:-platform-local}
+  ANALYST_DB_PASSWORD: ${ANALYST_DB_PASSWORD:-analyst-local}
+  SOURCE_DB_HOST: source-db
+  SOURCE_DB_NAME: ${SOURCE_DB_NAME:-core_banking}
+  SOURCE_DB_USER: ${SOURCE_DB_USER:-core_banking}
+  SOURCE_DB_PASSWORD: ${SOURCE_DB_PASSWORD:-core-banking-local}
+  HISTORY_DAYS: ${HISTORY_DAYS:-7}
+  EXTRACT_OVERLAP_MINUTES: ${EXTRACT_OVERLAP_MINUTES:-5}
+  BNM_BASE_URL: ${BNM_BASE_URL:-https://api.bnm.gov.my/public}
+  FX_CURRENCIES: ${FX_CURRENCIES:-USD,SGD,JPY}
+  ICEBERG_SNAPSHOT_RETENTION_DAYS: ${ICEBERG_SNAPSHOT_RETENTION_DAYS:-30}
+  DUCKDB_PATH: /opt/airflow/state/warehouse.duckdb
+  ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+  PYTHONPATH: /opt/airflow/src
+  TZ: Asia/Kuala_Lumpur
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: docker/airflow/Dockerfile
+  image: banking-lakehouse/airflow:local
+  pull_policy: never
+  user: "${AIRFLOW_UID:-50000}:0"
+  environment: &airflow-env
+    <<: *pipeline-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Kuala_Lumpur
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-YmFua2luZy1sYWtlaG91c2UtbG9jYWwtZGVtby1rZXk=}
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${PLATFORM_DB_USER:-platform}:${PLATFORM_DB_PASSWORD:-platform-local}@platform-db:5432/airflow
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-banking-lakehouse-local-demo-jwt-secret-not-for-production}
+    AIRFLOW__API_AUTH__JWT_ISSUER: banking-lakehouse
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    BATCH_INTERVAL: ${BATCH_INTERVAL:-@daily}
+    DBT_PROJECT_DIR: /opt/airflow/dbt
+    DBT_PROFILES_DIR: /opt/airflow/dbt
+    DBT_TARGET_PATH: /opt/airflow/state/dbt-target
+    DBT_LOG_PATH: /opt/airflow/state/dbt-logs
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./src:/opt/airflow/src
+    - ./dbt:/opt/airflow/dbt
+    - ./tests:/opt/airflow/tests
+    - ./pytest.ini:/opt/airflow/pytest.ini:ro
+    - ./ruff.toml:/opt/airflow/ruff.toml:ro
+    - ./docs:/opt/airflow/docs:ro
+    - airflow-logs:/opt/airflow/logs
+    - pipeline-state:/opt/airflow/state
+  depends_on: &airflow-depends-on
+    platform-init:
+      condition: service_completed_successfully
+
+services:
+  # Airflow metadata, pipeline control tables and the Iceberg catalog.
+  platform-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${PLATFORM_DB_USER:-platform}
+      POSTGRES_PASSWORD: ${PLATFORM_DB_PASSWORD:-platform-local}
+      POSTGRES_DB: platform
+      TZ: Asia/Kuala_Lumpur
+    volumes:
+      - platform-db-data:/var/lib/postgresql/data
+      - ./docker/platform-db/01-databases.sql:/docker-entrypoint-initdb.d/01-databases.sql:ro
+    ports:
+      - "127.0.0.1:${PLATFORM_DB_HOST_PORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PLATFORM_DB_USER:-platform} -d iceberg_catalog"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # Local S3-compatible object storage for bronze, silver and gold.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.54
+    entrypoint: ["/bin/sh", "/config/start.sh"]
+    environment:
+      S3_BUCKET: ${S3_BUCKET:-lakehouse}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-pipeline-local}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-pipeline-local-secret}
+      S3_ANALYST_ACCESS_KEY: ${S3_ANALYST_ACCESS_KEY:-analyst-local}
+      S3_ANALYST_SECRET_KEY: ${S3_ANALYST_SECRET_KEY:-analyst-local-secret}
+    volumes:
+      - ./docker/seaweedfs/start.sh:/config/start.sh:ro
+      - seaweedfs-data:/data
+    ports:
+      - "127.0.0.1:${S3_PORT:-8333}:8333"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/status || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  # Simulated core-banking database, the pipeline's source system.
+  source-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${SOURCE_DB_USER:-core_banking}
+      POSTGRES_PASSWORD: ${SOURCE_DB_PASSWORD:-core-banking-local}
+      POSTGRES_DB: ${SOURCE_DB_NAME:-core_banking}
+      TZ: Asia/Kuala_Lumpur
+    volumes:
+      - source-db-data:/var/lib/postgresql/data
+      - ./docker/source-db/01-schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    ports:
+      - "127.0.0.1:${SOURCE_DB_HOST_PORT:-5434}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SOURCE_DB_USER:-core_banking} -d ${SOURCE_DB_NAME:-core_banking}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # Keeps writing banking activity on its own, independent of the pipeline.
+  source-producer:
+    build:
+      context: .
+      dockerfile: docker/producer/Dockerfile
+    image: banking-lakehouse/producer:local
+    pull_policy: never
+    environment:
+      SOURCE_DB_HOST: source-db
+      SOURCE_DB_NAME: ${SOURCE_DB_NAME:-core_banking}
+      SOURCE_DB_USER: ${SOURCE_DB_USER:-core_banking}
+      SOURCE_DB_PASSWORD: ${SOURCE_DB_PASSWORD:-core-banking-local}
+      PRODUCER_ENABLED: ${PRODUCER_ENABLED:-true}
+      PRODUCER_SEED: ${PRODUCER_SEED:-42}
+      HISTORY_DAYS: ${HISTORY_DAYS:-7}
+      N_CUSTOMERS: ${N_CUSTOMERS:-200}
+      TXNS_PER_DAY: ${TXNS_PER_DAY:-500}
+      MESSY_RATE: ${MESSY_RATE:-0.01}
+      MAX_EVENTS_PER_MINUTE: ${MAX_EVENTS_PER_MINUTE:-120}
+      TZ: Asia/Kuala_Lumpur
+    depends_on:
+      source-db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Creates the bucket, control tables, catalog namespaces and analyst access.
+  platform-init:
+    <<: *airflow-common
+    entrypoint: ["/opt/pipeline-venv/bin/python", "-m", "bank_pipeline.bootstrap"]
+    command: []
+    depends_on:
+      platform-db:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    restart: "no"
+
+  # Prepares the Airflow database and the login user.
+  airflow-init:
+    <<: *airflow-common
+    command: version
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type DagProcessorJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Serves the dbt documentation and lineage site that the transform DAG generates.
+  dbt-docs:
+    image: banking-lakehouse/airflow:local
+    pull_policy: never
+    user: "${AIRFLOW_UID:-50000}:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - mkdir -p /opt/airflow/state/dbt-target && exec /opt/pipeline-venv/bin/python -m http.server 8081 --directory /opt/airflow/state/dbt-target
+    volumes:
+      - pipeline-state:/opt/airflow/state
+    ports:
+      - "127.0.0.1:${DBT_DOCS_PORT:-8081}:8081"
+    depends_on:
+      platform-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  platform-db-data:
+  source-db-data:
+  seaweedfs-data:
+  airflow-logs:
+  pipeline-state:

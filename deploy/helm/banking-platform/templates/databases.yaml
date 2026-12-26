@@ -1,0 +1,99 @@
+{{- /*
+  The two Postgres servers, written once and repeated:
+    platform-db: Airflow metadata, pipeline control tables and the Iceberg catalog.
+    source-db:   the simulated core-banking system.
+  Each is a StatefulSet, so its data volume stays with it across restarts and upgrades.
+*/ -}}
+{{- $databases := list
+  (dict "name" "platform-db" "db" "platform" "userKey" "PLATFORM_DB_USER" "passwordKey" "PLATFORM_DB_PASSWORD" "initKey" "01-databases.sql" "size" .Values.storage.platformDb "readyDb" "iceberg_catalog")
+  (dict "name" "source-db" "db" .Values.pipeline.sourceDbName "userKey" "SOURCE_DB_USER" "passwordKey" "SOURCE_DB_PASSWORD" "initKey" "01-schema.sql" "size" .Values.storage.sourceDb "readyDb" .Values.pipeline.sourceDbName)
+}}
+{{- range $databases }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .name }}
+  labels:
+    {{- include "bankingPlatform.labels" $ | nindent 4 }}
+    {{- include "bankingPlatform.selector" .name | nindent 4 }}
+spec:
+  selector:
+    {{- include "bankingPlatform.selector" .name | nindent 4 }}
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .name }}
+  labels:
+    {{- include "bankingPlatform.labels" $ | nindent 4 }}
+    {{- include "bankingPlatform.selector" .name | nindent 4 }}
+spec:
+  serviceName: {{ .name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "bankingPlatform.selector" .name | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bankingPlatform.labels" $ | nindent 8 }}
+        {{- include "bankingPlatform.selector" .name | nindent 8 }}
+    spec:
+      containers:
+        - name: postgres
+          image: {{ $.Values.images.postgres }}
+          env:
+            - name: POSTGRES_USER
+              valueFrom: {secretKeyRef: {name: banking-pipeline-secrets, key: {{ .userKey }}}}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: banking-pipeline-secrets, key: {{ .passwordKey }}}}
+            - name: POSTGRES_DB
+              value: {{ .db | quote }}
+            # A sub-folder, because a new volume can contain lost+found, which Postgres refuses.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: TZ
+              value: Asia/Kuala_Lumpur
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d {{ .readyDb }}"]
+            periodSeconds: 5
+            failureThreshold: 20
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\""]
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            {{- toYaml $.Values.resources.database | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: init
+          configMap:
+            name: banking-init-files
+            items:
+              - key: {{ .initKey }}
+                path: {{ .initKey }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- include "bankingPlatform.storageClass" $ | nindent 8 }}
+        resources:
+          requests:
+            storage: {{ .size }}
+{{- end }}

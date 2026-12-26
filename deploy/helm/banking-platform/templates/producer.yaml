@@ -1,0 +1,58 @@
+# Keeps writing banking activity into source-db, independent of the pipeline.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: source-producer
+  labels:
+    {{- include "bankingPlatform.labels" . | nindent 4 }}
+    {{- include "bankingPlatform.selector" "source-producer" | nindent 4 }}
+spec:
+  replicas: 1          # one writer only: two would create activity twice
+  strategy:
+    type: Recreate     # the old pod stops before the new one starts, for the same reason
+  selector:
+    matchLabels:
+      {{- include "bankingPlatform.selector" "source-producer" | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bankingPlatform.labels" . | nindent 8 }}
+        {{- include "bankingPlatform.selector" "source-producer" | nindent 8 }}
+    spec:
+      # No service-link variables (such as PLATFORM_DB_PORT=tcp://...), which clash with our settings.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      initContainers:
+        # Waits for the source database, like depends_on in Compose.
+        - name: wait-for-source-db
+          image: {{ .Values.images.postgres }}
+          command: ["sh", "-c", "until pg_isready -h source-db -p 5432 -U readiness-probe; do sleep 2; done"]
+          resources:
+            {{- toYaml .Values.resources.small | nindent 12 }}
+      containers:
+        - name: producer
+          image: {{ .Values.images.producer }}
+          imagePullPolicy: {{ .Values.images.localPullPolicy }}
+          env:
+            - name: SOURCE_DB_HOST
+              value: source-db
+            - name: SOURCE_DB_PORT
+              value: "5432"
+            - name: SOURCE_DB_NAME
+              value: {{ .Values.pipeline.sourceDbName | quote }}
+            - name: SOURCE_DB_USER
+              valueFrom: {secretKeyRef: {name: banking-pipeline-secrets, key: SOURCE_DB_USER}}
+            - name: SOURCE_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: banking-pipeline-secrets, key: SOURCE_DB_PASSWORD}}
+            - {name: PRODUCER_ENABLED, value: {{ .Values.producer.enabled | quote }}}
+            - {name: PRODUCER_SEED, value: {{ .Values.producer.seed | quote }}}
+            - {name: HISTORY_DAYS, value: {{ .Values.pipeline.historyDays | quote }}}
+            - {name: N_CUSTOMERS, value: {{ .Values.producer.nCustomers | quote }}}
+            - {name: TXNS_PER_DAY, value: {{ .Values.producer.txnsPerDay | quote }}}
+            - {name: MESSY_RATE, value: {{ .Values.producer.messyRate | quote }}}
+            - {name: MAX_EVENTS_PER_MINUTE, value: {{ .Values.producer.maxEventsPerMinute | quote }}}
+            - {name: TZ, value: Asia/Kuala_Lumpur}
+          resources:
+            {{- toYaml .Values.resources.small | nindent 12 }}

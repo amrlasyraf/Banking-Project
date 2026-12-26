@@ -1,0 +1,9 @@
+# Normalise line endings to LF in the repo.
+# Why: files are edited on Windows but run inside Linux containers.
+# A shell script with Windows CRLF endings fails with "bad interpreter".
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

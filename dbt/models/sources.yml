@@ -1,0 +1,40 @@
+# Sources are the raw inputs dbt reads but does not build.
+version: 2
+
+sources:
+  - name: bronze
+    description: Raw Parquet files. Every value is text, exactly as the source sent it.
+    schema: main
+    tables:
+      - name: transactions
+        description: Append-only transaction status events from core banking.
+        config:
+          external_location: "read_parquet('{{ env_var('BRONZE_ROOT', 's3://' ~ env_var('S3_BUCKET', 'lakehouse') ~ '/bronze') }}/core_banking/table=transactions/**/*.parquet', hive_partitioning = false, union_by_name = true)"
+          loaded_at_field: "ingestion_ts::timestamptz"
+          freshness:   # D4: alert when no new data arrives
+            warn_after: {count: 48, period: hour}
+            error_after: {count: 96, period: hour}
+      - name: customers
+        description: Customer rows that changed in each extract window.
+        config:
+          external_location: "read_parquet('{{ env_var('BRONZE_ROOT', 's3://' ~ env_var('S3_BUCKET', 'lakehouse') ~ '/bronze') }}/core_banking/table=customers/**/*.parquet', hive_partitioning = false, union_by_name = true)"
+      - name: accounts
+        description: Account rows that changed in each extract window.
+        config:
+          external_location: "read_parquet('{{ env_var('BRONZE_ROOT', 's3://' ~ env_var('S3_BUCKET', 'lakehouse') ~ '/bronze') }}/core_banking/table=accounts/**/*.parquet', hive_partitioning = false, union_by_name = true)"
+      - name: fx_rates
+        description: BNM 17:00 closing rates, quoted in MYR.
+        config:
+          external_location: "read_parquet('{{ env_var('BRONZE_ROOT', 's3://' ~ env_var('S3_BUCKET', 'lakehouse') ~ '/bronze') }}/bnm_fx/table=fx_rates/**/*.parquet', hive_partitioning = false, union_by_name = true)"
+          loaded_at_field: "ingestion_ts::timestamptz"
+          freshness:   # Longer limits, because BNM publishes no rates at weekends or on holidays.
+            warn_after: {count: 96, period: hour}
+            error_after: {count: 168, period: hour}
+
+  - name: control
+    description: Pipeline control tables in Postgres.
+    database: control
+    schema: public
+    tables:
+      - name: batch_log
+        description: One row per batch. dbt reads only batches with status 'loaded'.

@@ -1,0 +1,91 @@
+# Values for the official Apache Airflow Helm chart, version 1.22.0 (pinned in deploy/k8s/deploy.sh).
+# Only settings that differ from the chart defaults are listed. The aim is the same Airflow as
+# in docker-compose.yml: same image, same executor, same settings.
+
+# Our image: Airflow 3.3.2 plus the pipeline venv, with DAGs, code and dbt baked in.
+defaultAirflowRepository: banking-lakehouse/airflow
+defaultAirflowTag: local      # deploy.sh sets the commit's tag, so an upgrade restarts the pods
+airflowVersion: "3.3.2"
+images:
+  airflow:
+    pullPolicy: Never        # built straight into minikube by deploy.sh, never pulled
+
+# Tasks run inside the scheduler pod, as in Compose. This keeps one writer for the DuckDB
+# build file. The KubernetesExecutor (a pod per task) is the 100x option in the README.
+executor: LocalExecutor
+
+# The platform chart's Postgres holds the Airflow database, so the chart's own is turned off.
+postgresql:
+  enabled: false
+redis:
+  enabled: false             # only needed by the Celery executor
+statsd:
+  enabled: false
+triggerer:
+  enabled: false             # no deferrable tasks in this pipeline, and Compose has none either
+
+# Credentials come from the Secret made by the platform chart (banking-airflow-secrets), so they
+# stay the same across upgrades instead of being generated again.
+data:
+  metadataSecretName: banking-airflow-secrets
+fernetKeySecretName: banking-airflow-secrets
+jwtSecretName: banking-airflow-secrets
+apiSecretKeySecretName: banking-airflow-secrets
+
+# Pipeline settings and credentials for every Airflow container, the same variables as Compose.
+extraEnvFrom: |
+  - configMapRef:
+      name: banking-pipeline-config
+  - secretRef:
+      name: banking-pipeline-secrets
+
+config:
+  core:
+    default_timezone: Asia/Kuala_Lumpur
+    dags_are_paused_at_creation: 'True'
+    load_examples: 'False'
+  scheduler:
+    enable_health_check: 'True'
+  api_auth:
+    jwt_issuer: banking-lakehouse
+
+# Plain Jobs instead of Helm hooks, so `helm upgrade --install --wait` does not wait for pods
+# that are themselves waiting for the database migration.
+migrateDatabaseJob:
+  useHelmHooks: false
+  applyCustomEnv: false
+createUserJob:
+  useHelmHooks: false
+  applyCustomEnv: false
+  # Demo login, the same as Compose. Override with --set in a shared cluster.
+  defaultUser:
+    username: admin
+    password: admin
+
+scheduler:
+  # The scheduler runs the tasks, so it holds the DuckDB file and dbt output.
+  extraVolumes:
+    - name: pipeline-state
+      persistentVolumeClaim:
+        claimName: banking-pipeline-state
+  extraVolumeMounts:
+    - name: pipeline-state
+      mountPath: /opt/airflow/state
+  resources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {memory: 3Gi}
+
+# Task logs are kept on a volume attached to the scheduler, where LocalExecutor runs tasks.
+workers:
+  persistence:
+    size: 2Gi
+
+apiServer:
+  resources:
+    requests: {cpu: 200m, memory: 512Mi}
+    limits: {memory: 1536Mi}
+
+dagProcessor:
+  resources:
+    requests: {cpu: 100m, memory: 512Mi}
+    limits: {memory: 1Gi}

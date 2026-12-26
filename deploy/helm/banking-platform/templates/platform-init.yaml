@@ -1,0 +1,47 @@
+# One-time setup: bucket, control tables, Iceberg namespaces and analyst access. The same
+# command as the platform-init service in Compose. Every step checks first, so it runs again
+# safely on every install and upgrade.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: platform-init
+  labels:
+    {{- include "bankingPlatform.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    # The previous run is kept until the next one starts, so its log can still be read.
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- include "bankingPlatform.labels" . | nindent 8 }}
+        {{- include "bankingPlatform.selector" "platform-init" | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      # No service-link variables (such as PLATFORM_DB_PORT=tcp://...), which clash with our settings.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 50000
+        runAsGroup: 0
+      initContainers:
+        - name: wait-for-services
+          image: {{ .Values.images.postgres }}
+          command:
+            - bash
+            - -c
+            - until pg_isready -h platform-db -p 5432 -U readiness-probe && (echo > /dev/tcp/seaweedfs/8333) 2>/dev/null; do sleep 2; done
+          resources:
+            {{- toYaml .Values.resources.small | nindent 12 }}
+      containers:
+        - name: platform-init
+          image: {{ .Values.images.pipeline }}
+          imagePullPolicy: {{ .Values.images.localPullPolicy }}
+          command: ["/opt/pipeline-venv/bin/python", "-m", "bank_pipeline.bootstrap"]
+          envFrom:
+            - configMapRef: {name: banking-pipeline-config}
+            - secretRef: {name: banking-pipeline-secrets}
+          resources:
+            {{- toYaml .Values.resources.small | nindent 12 }}

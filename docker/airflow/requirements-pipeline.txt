@@ -1,0 +1,14 @@
+# Pipeline environment, installed in /opt/pipeline-venv, apart from Airflow's own packages.
+# These versions were tested together. Upgrade them together and rerun the tests.
+dbt-core==1.12.6
+dbt-duckdb==1.11.1
+duckdb==1.5.6
+pyiceberg[sql-postgres,pyarrow,pyiceberg-core]==0.12.0
+pyarrow==26.0.1
+boto3==1.44.5
+psycopg2-binary==2.9.13
+
+# Test and lint tools
+pytest==9.2.0
+ruff==0.17.5
+Faker==40.54.0

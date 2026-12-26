@@ -1,0 +1,35 @@
+# --- Private / local-only -------------------------------------------------
+# Private workspace files
+_local/
+
+# Secrets: real values live in .env (copy from .env.example). Never committed.
+.env
+.env.*
+!.env.example
+
+# --- Runtime data produced by the pipeline -------------------------------
+# Local data folders and Airflow logs.
+data/
+logs/
+
+# --- dbt build output ----------------------------------------------------
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/
+
+# --- Python ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# --- Editors / OS ---------------------------------------------------------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# dbt CI fixtures, generated on each run
+dbt/ci/build/

@@ -1,0 +1,74 @@
+# Settings for the platform chart. The defaults match docker-compose.yml and .env.example.
+# Every credential below is a local demo value. In a shared cluster, set them from a secret
+# store (for example External Secrets) or a private values file, never from this file.
+
+images:
+  pipeline: banking-lakehouse/airflow:local
+  producer: banking-lakehouse/producer:local
+  postgres: postgres:17
+  seaweedfs: chrislusf/seaweedfs:4.54
+  # The pipeline and producer images are built straight into the cluster (see deploy/k8s/deploy.sh),
+  # so they are never pulled from a registry. deploy.sh replaces the "local" tag with the commit.
+  localPullPolicy: Never
+
+storage:
+  className: ""          # empty means the cluster's default storage class
+  platformDb: 2Gi
+  sourceDb: 2Gi
+  seaweedfs: 5Gi
+  pipelineState: 2Gi
+
+# Init files, passed in by deploy.sh with --set-file from docker/, so there is only one copy of each.
+initFiles:
+  platformDbSql: ""
+  sourceDbSql: ""
+  seaweedfsStart: ""
+
+pipeline:
+  s3Bucket: lakehouse
+  s3Region: us-east-1
+  sourceDbName: core_banking
+  historyDays: "7"
+  extractOverlapMinutes: "5"
+  bnmBaseUrl: https://api.bnm.gov.my/public
+  fxCurrencies: USD,SGD,JPY
+  snapshotRetentionDays: "30"
+  batchInterval: "@daily"
+
+producer:
+  enabled: "true"
+  seed: "42"
+  nCustomers: "200"
+  txnsPerDay: "500"
+  messyRate: "0.01"
+  maxEventsPerMinute: "120"
+
+dbtDocs:
+  enabled: true
+
+secrets:
+  s3AccessKey: pipeline-local
+  s3SecretKey: pipeline-local-secret
+  s3AnalystAccessKey: analyst-local
+  s3AnalystSecretKey: analyst-local-secret
+  platformDbUser: platform
+  platformDbPassword: platform-local
+  analystDbPassword: analyst-local
+  sourceDbUser: core_banking
+  sourceDbPassword: core-banking-local
+  alertWebhookUrl: ""
+  # Read by the Airflow chart (see deploy/helm/airflow-values.yaml).
+  airflowFernetKey: YmFua2luZy1sYWtlaG91c2UtbG9jYWwtZGVtby1rZXk=
+  airflowJwtSecret: banking-lakehouse-local-demo-jwt-secret-not-for-production
+  airflowApiSecretKey: banking-lakehouse-local-demo-api-secret-not-for-production
+
+resources:
+  database:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 1Gi}
+  seaweedfs:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 1Gi}
+  small:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 512Mi}

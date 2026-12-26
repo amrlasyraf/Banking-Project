@@ -1,0 +1,756 @@
+# Tests and descriptions for gold, the layer analysts query.
+version: 2
+
+models:
+  - name: dim_date
+    description: Calendar dimension. Grain is one row per day.
+    columns:
+      - name: date_key
+        description: Date as an integer in YYYYMMDD form.
+        data_tests: [unique, not_null]
+
+  - name: dim_customer
+    description: Customer dimension. Grain is one row per customer version (SCD Type 2).
+    columns:
+      - name: customer_key
+        description: Surrogate key of this customer version.
+        data_tests: [unique, not_null]
+      - name: customer_id
+        description: Business ID of the customer.
+        data_tests: [not_null]
+      - name: name_masked
+        description: Initials only, for example N*** E***. The full name stays in silver.
+      - name: email_masked
+        description: Email with the personal part hidden.
+      - name: phone_masked
+        description: Phone number showing the last four digits only.
+      - name: birth_year
+        description: Year of birth only. The full birth date stays in silver.
+
+  - name: dim_account
+    description: Account dimension. Grain is one row per account version (SCD Type 2).
+    columns:
+      - name: account_key
+        description: Surrogate key of this account version.
+        data_tests: [unique, not_null]
+      - name: account_id
+        description: Business ID of the account.
+        data_tests: [not_null]
+      - name: customer_id
+        description: Owner of the account.
+        data_tests: [not_null]
+
+  # A contract fixes the column names and data types of the two tables analysts query. dbt
+  # compares the model's output with this list before building, and refuses to build when a
+  # column is missing, extra or of another type, for example a money column that stops being
+  # an exact decimal. Changing a column here is therefore a deliberate, reviewed change.
+  - name: fact_transaction
+    description: One row per transaction, updated as it moves through its statuses.
+    config:
+      contract: {enforced: true}
+    columns:
+      - name: transaction_id
+        data_type: varchar
+        description: Business ID of the transaction.
+        data_tests: [unique, not_null]
+      - name: customer_key
+        data_type: varchar
+        description: Customer version that was true when the transaction happened.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_key
+      - name: account_key
+        data_type: varchar
+        description: Account version that was true when the transaction happened.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_account')
+                field: account_key
+      - name: date_key
+        data_type: integer
+        description: Transaction date in Malaysia time.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: reversal_date_key
+        data_type: integer
+        description: Day the reversal was booked, in Malaysia time. A second link to dim_date. Empty unless reversed.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: customer_id
+        data_type: varchar
+        description: Business ID of the customer who owned the account at the time.
+      - name: account_id
+        data_type: varchar
+        description: Business ID of the account.
+      - name: transaction_date
+        data_type: date
+        description: Calendar date of transaction_dt in Malaysia time.
+      - name: transaction_dt
+        data_type: timestamp with time zone
+        description: When the transaction happened at the source.
+      - name: opened_dt
+        data_type: timestamp with time zone
+        description: When the OPEN event was created.
+      - name: approved_dt
+        data_type: timestamp with time zone
+        description: When the APPROVED event was created.
+      - name: completed_dt
+        data_type: timestamp with time zone
+        description: When the SETTLED or FAILED event was created.
+      - name: settled_dt
+        data_type: timestamp with time zone
+        description: When the SETTLED event was created. Kept after a reversal.
+      - name: reversed_dt
+        data_type: timestamp with time zone
+        description: When the REVERSED event was created.
+      - name: reversal_date
+        data_type: date
+        description: Day the reversal was booked, in Malaysia time. Empty unless a settled transaction is REVERSED.
+      - name: current_status
+        data_type: varchar
+        description: OPEN, APPROVED, SETTLED, FAILED or REVERSED.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: "{{ var('accepted_statuses') }}"
+      - name: is_settled
+        data_type: boolean
+        description: True for SETTLED, and for REVERSED after a settlement, whose settlement still happened on transaction_date. False for a reversal that follows a failure (A9).
+      - name: is_reversed
+        data_type: boolean
+        description: True when a settled transaction was later reversed.
+      - name: is_failed
+        data_type: boolean
+        description: True for FAILED.
+      - name: is_in_flight
+        data_type: boolean
+        description: True for OPEN and APPROVED.
+      - name: transaction_type
+        data_type: varchar
+        description: DEBIT (money out) or CREDIT (money in).
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: "{{ var('accepted_transaction_types') }}"
+      - name: channel
+        data_type: varchar
+        description: Where the transaction was made, for example CARD.
+      - name: currency
+        data_type: varchar
+        description: Currency of amount, which is always the account's currency. When an event's label disagrees (A7), the label is in silver_transactions.reported_currency.
+      - name: amount
+        data_type: decimal(18, 2)
+        description: Amount in the account's currency, always positive. This is what the account was charged or credited.
+      - name: original_currency
+        data_type: varchar
+        description: Currency the customer paid in, for example SGD for a card spend abroad on a MYR account.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: "{{ var('accepted_currencies') }}"
+      - name: original_amount
+        data_type: decimal(18, 2)
+        description: Amount the customer paid, in original_currency. The same as amount when no conversion happened.
+        data_tests: [not_null]
+      - name: is_cross_currency
+        data_type: boolean
+        description: True when original_currency differs from the account's currency.
+      - name: fx_rate
+        data_type: decimal(18, 8)
+        description: MYR value of one unit of currency on transaction_date.
+      - name: fx_rate_status
+        data_type: varchar
+        description: final, or provisional while a later BNM rate could still replace it.
+      - name: fx_source_rate_date
+        data_type: date
+        description: Date of the BNM rate used, earlier than transaction_date on weekends and holidays.
+      - name: amount_myr
+        data_type: decimal(18, 2)
+        description: Amount converted to MYR.
+        data_tests: [not_null]
+      - name: signed_amount_myr
+        data_type: decimal(18, 2)
+        description: amount_myr, negative for debits and positive for credits.
+        data_tests: [not_null]
+      - name: dq_status
+        data_type: varchar
+        description: valid, or flagged when a warning check applied. Rejected rows never reach gold.
+      - name: dq_issues
+        data_type: varchar
+        description: Comma-separated check codes that applied to this transaction.
+      - name: updated_ts
+        data_type: timestamp with time zone
+        description: When this row was last rebuilt. Publish uses it to send only changed rows.
+
+  - name: mart_customer_daily_totals
+    description: Daily activity and MYR totals. Grain is one row per customer per day with any activity, including reversals. Days are transaction dates, and reversals are on the day they were booked. A day whose only activity was later undone or moved keeps a row of zeros until the next full refresh.
+    config:
+      contract: {enforced: true}
+    columns:
+      - name: customer_day_key
+        data_type: varchar
+        description: Customer ID and date combined.
+        data_tests: [unique, not_null]
+      - name: customer_id
+        data_type: varchar
+        description: Business ID of the customer.
+        data_tests: [not_null]
+      - name: transaction_date
+        data_type: date
+        description: The day, in Malaysia time. Transactions count on the day they happened, reversals on the day they were booked.
+        data_tests: [not_null]
+      - name: date_key
+        data_type: integer
+        description: transaction_date as YYYYMMDD, the link to dim_date.
+      - name: transaction_count
+        data_type: bigint
+        description: All transactions that day, in any status. Zero on a day with only reversals.
+      - name: settled_count
+        data_type: bigint
+        description: Transactions that settled, including those reversed later.
+      - name: in_flight_count
+        data_type: bigint
+        description: OPEN and APPROVED transactions.
+      - name: failed_count
+        data_type: bigint
+        description: FAILED transactions.
+      - name: accounts_used
+        data_type: bigint
+        description: Distinct accounts with a transaction that day.
+      - name: settled_credit_myr
+        data_type: decimal(18, 2)
+        description: Money in from settled transactions.
+      - name: settled_debit_myr
+        data_type: decimal(18, 2)
+        description: Money out from settled transactions.
+      - name: settled_net_myr
+        data_type: decimal(18, 2)
+        description: Settled credits minus settled debits.
+      - name: settled_gross_myr
+        data_type: decimal(18, 2)
+        description: Settled credits plus settled debits, the total value moved.
+      - name: in_flight_myr
+        data_type: decimal(18, 2)
+        description: Value of OPEN and APPROVED transactions, not yet part of the totals.
+      - name: failed_myr
+        data_type: decimal(18, 2)
+        description: Value of FAILED transactions, shown as activity only.
+      - name: reversed_count
+        data_type: bigint
+        description: Reversals booked that day.
+      - name: reversed_myr
+        data_type: decimal(18, 2)
+        description: Value of the reversals booked that day, at their original MYR amount.
+      - name: reversal_net_myr
+        data_type: decimal(18, 2)
+        description: Effect of that day's reversals on the balance. A reversed debit gives money back, so it is positive.
+      - name: booked_net_myr
+        data_type: decimal(18, 2)
+        description: settled_net_myr plus reversal_net_myr. Transaction-date activity with reversals on their booking day, not a posting-date ledger.
+        data_tests: [not_null]
+      - name: has_provisional_fx
+        data_type: boolean
+        description: True when a value that day may still change once the final BNM rate arrives.
+      - name: updated_ts
+        data_type: timestamp with time zone
+        description: The newest change that caused this day to be recalculated, also when that change left the day. Publish uses it to send only changed rows.
+
+unit_tests:
+  - name: fx_uses_bnm_unit_and_classifies_rates
+    description: JPY is per 100, weekends are final, days after the newest rate are provisional, and C4 compares Monday with Friday.
+    model: silver_fx_rates_daily
+    overrides:
+      # A 1% outlier threshold, so Friday to Monday (+1.85%) is flagged.
+      vars: {as_of_date: "2026-10-06", fx_outlier_pct: 1}
+    given:
+      # Files and Postgres tables have no dbt-managed columns, so these inputs are written as SQL.
+      - input: source('control', 'batch_log')
+        format: sql
+        rows: |
+          select 'f1' as batch_id, 'bnm_fx' as source, 'loaded' as status,
+                 timestamptz '2026-10-06 18:00:00+08' as loaded_ts
+      - input: source('bronze', 'fx_rates')
+        format: sql
+        rows: |
+          select 'f1' as batch_id, 'JPY' as currency_code, '2026-10-02' as rate_date, '100' as unit,
+                 '2.70' as middle_rate, '2.60' as buying_rate, '2.80' as selling_rate,
+                 '2026-10-06T18:00:00+08:00' as ingestion_ts
+          union all
+          select 'f1', 'JPY', '2026-10-05', '100', null, '2.70', '2.80', '2026-10-06T18:00:00+08:00'
+    expect:
+      rows:
+        - {currency_code: JPY, rate_date: "2026-10-02", fx_rate: 0.02700000, fx_rate_status: final, is_rate_outlier: false}
+        - {currency_code: JPY, rate_date: "2026-10-03", fx_rate: 0.02700000, fx_rate_status: final, is_rate_outlier: false}
+        - {currency_code: JPY, rate_date: "2026-10-04", fx_rate: 0.02700000, fx_rate_status: final, is_rate_outlier: false}
+        - {currency_code: JPY, rate_date: "2026-10-05", fx_rate: 0.02750000, fx_rate_status: final, is_rate_outlier: true}
+        - {currency_code: JPY, rate_date: "2026-10-06", fx_rate: 0.02750000, fx_rate_status: provisional, is_rate_outlier: false}
+        - {currency_code: MYR, rate_date: "2026-10-02", fx_rate: 1.00000000, fx_rate_status: final, is_rate_outlier: false}
+        - {currency_code: MYR, rate_date: "2026-10-03", fx_rate: 1.00000000, fx_rate_status: final, is_rate_outlier: false}
+        - {currency_code: MYR, rate_date: "2026-10-04", fx_rate: 1.00000000, fx_rate_status: final, is_rate_outlier: false}
+        - {currency_code: MYR, rate_date: "2026-10-05", fx_rate: 1.00000000, fx_rate_status: final, is_rate_outlier: false}
+        - {currency_code: MYR, rate_date: "2026-10-06", fx_rate: 1.00000000, fx_rate_status: final, is_rate_outlier: false}
+
+  - name: latest_created_event_wins_even_when_it_arrives_out_of_order
+    description: The newest created_dt decides the status, with no status ranking.
+    model: silver_transactions
+    overrides:
+      macros: {is_incremental: false}
+    given:
+      - input: ref('silver_transaction_events')
+        rows:
+          - {event_id: e3, transaction_id: T1, account_id: A1, transaction_dt: "2026-10-05 10:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 10000, currency: JPY, created_dt: "2026-10-05 10:05:00+08", ingestion_ts: "2026-10-05 11:00:00+08", dq_status: valid}
+          - {event_id: e1, transaction_id: T1, account_id: A1, transaction_dt: "2026-10-05 10:00:00+08", status: OPEN, transaction_type: DEBIT, amount: 10000, currency: JPY, created_dt: "2026-10-05 10:00:00+08", ingestion_ts: "2026-10-05 12:00:00+08", dq_status: valid}
+          - {event_id: e4, transaction_id: T2, account_id: A1, transaction_dt: "2026-10-05 11:00:00+08", status: FAILED, transaction_type: DEBIT, amount: 50, currency: MYR, created_dt: "2026-10-05 11:05:00+08", ingestion_ts: "2026-10-05 12:00:00+08", dq_status: valid}
+          - {event_id: e5, transaction_id: T2, account_id: A1, transaction_dt: "2026-10-05 11:00:00+08", status: APPROVED, transaction_type: DEBIT, amount: 50, currency: MYR, created_dt: "2026-10-05 11:10:00+08", ingestion_ts: "2026-10-05 12:00:00+08", dq_status: valid}
+          - {event_id: e6, transaction_id: T3, account_id: A1, transaction_dt: "2026-10-05 12:00:00+08", status: OPEN, transaction_type: DEBIT, amount: 99, currency: MYR, created_dt: "2026-10-05 12:00:00+08", ingestion_ts: "2026-10-05 13:00:00+08", dq_status: rejected}
+      - input: ref('silver_fx_rates_daily')
+        rows:
+          - {currency_code: JPY, rate_date: "2026-10-05", fx_rate: 0.02750000, fx_rate_status: final}
+          - {currency_code: MYR, rate_date: "2026-10-05", fx_rate: 1.00000000, fx_rate_status: final}
+      - input: ref('silver_accounts_history')
+        rows:
+          - {account_id: A1, account_status: ACTIVE, dq_status: valid, valid_from_dt: "2026-01-01 00:00:00+08"}
+    expect:
+      rows:
+        - {transaction_id: T1, current_status: SETTLED, amount_myr: 275.00, has_invalid_transition: false}
+        - {transaction_id: T2, current_status: APPROVED, amount_myr: 50.00, has_invalid_transition: true}
+
+  - name: provisional_rate_is_restated_when_the_final_rate_arrives
+    description: A transaction with no new events is recalculated when its rate changes.
+    model: silver_transactions
+    overrides:
+      macros: {is_incremental: true}
+    given:
+      # Written as SQL because the table does not exist yet on a first build.
+      - input: this
+        format: sql
+        rows: |
+          select 'T1' as transaction_id, 'A1' as account_id, timestamptz '2026-10-05 10:00:00+08' as transaction_dt,
+                 'USD' as currency, 'USD' as reported_currency, date '2026-10-05' as transaction_date,
+                 cast(4.10 as decimal(18, 8)) as fx_rate, 'provisional' as fx_rate_status,
+                 date '2026-10-05' as fx_source_rate_date,
+                 false as is_on_closed_account, false as has_currency_mismatch,
+                 timestamptz '2026-10-05 12:00:00+08' as last_event_updated_ts
+      - input: ref('silver_transaction_events')
+        rows:
+          - {event_id: e1, transaction_id: T1, account_id: A1, transaction_dt: "2026-10-05 10:00:00+08", status: SETTLED, transaction_type: CREDIT, amount: 100, currency: USD, created_dt: "2026-10-05 10:05:00+08", ingestion_ts: "2026-10-05 11:00:00+08", dq_status: valid, updated_ts: "2026-10-05 12:00:00+08"}
+      - input: ref('silver_fx_rates_daily')
+        rows:
+          - {currency_code: USD, rate_date: "2026-10-05", fx_rate: 4.20000000, fx_rate_status: final, source_rate_date: "2026-10-05"}
+      - input: ref('silver_accounts_history')
+        rows:
+          - {account_id: A1, currency: USD, account_status: ACTIVE, dq_status: valid, valid_from_dt: "2026-01-01 00:00:00+08"}
+    expect:
+      rows:
+        - {transaction_id: T1, fx_rate: 4.20000000, fx_rate_status: final, amount_myr: 420.00}
+
+  - name: fact_joins_the_dimension_version_true_at_transaction_time
+    description: Transactions before and after a profile change point to different versions.
+    model: fact_transaction
+    overrides:
+      macros: {is_incremental: false}
+    given:
+      - input: ref('silver_transactions')
+        rows:
+          - {transaction_id: BEFORE, account_id: A1, transaction_dt: "2026-10-05 10:00:00+08", transaction_date: "2026-10-05", current_status: SETTLED, transaction_type: DEBIT, amount_myr: 30.00}
+          - {transaction_id: AFTER, account_id: A1, transaction_dt: "2026-10-07 10:00:00+08", transaction_date: "2026-10-07", current_status: SETTLED, transaction_type: CREDIT, amount_myr: 80.00}
+      - input: ref('dim_account')
+        rows:
+          - {account_key: ACC_V1, account_id: A1, customer_id: C1, valid_from_dt: "2026-01-01 00:00:00+08"}
+      - input: ref('dim_customer')
+        rows:
+          - {customer_key: CUST_V1, customer_id: C1, valid_from_dt: "2026-01-01 00:00:00+08", valid_to_dt: "2026-10-06 00:00:00+08"}
+          - {customer_key: CUST_V2, customer_id: C1, valid_from_dt: "2026-10-06 00:00:00+08"}
+    expect:
+      rows:
+        - {transaction_id: BEFORE, customer_key: CUST_V1, account_key: ACC_V1, date_key: 20261005, signed_amount_myr: -30.00}
+        - {transaction_id: AFTER, customer_key: CUST_V2, account_key: ACC_V1, date_key: 20261007, signed_amount_myr: 80.00}
+
+  - name: daily_totals_count_only_settled_money
+    description: In-flight and failed transactions never enter the settled totals.
+    model: mart_customer_daily_totals
+    overrides:
+      macros: {is_incremental: false}
+    given:
+      - input: ref('fact_transaction')
+        rows:
+          - {transaction_id: T1, customer_id: C1, account_id: A1, transaction_date: "2026-10-05", is_settled: true, is_in_flight: false, is_failed: false, transaction_type: CREDIT, amount_myr: 100.00, signed_amount_myr: 100.00, fx_rate_status: final}
+          - {transaction_id: T2, customer_id: C1, account_id: A2, transaction_date: "2026-10-05", is_settled: true, is_in_flight: false, is_failed: false, transaction_type: DEBIT, amount_myr: 30.00, signed_amount_myr: -30.00, fx_rate_status: provisional}
+          - {transaction_id: T3, customer_id: C1, account_id: A1, transaction_date: "2026-10-05", is_settled: false, is_in_flight: true, is_failed: false, transaction_type: DEBIT, amount_myr: 50.00, signed_amount_myr: -50.00, fx_rate_status: final}
+          - {transaction_id: T4, customer_id: C1, account_id: A1, transaction_date: "2026-10-05", is_settled: false, is_in_flight: false, is_failed: true, transaction_type: DEBIT, amount_myr: 20.00, signed_amount_myr: -20.00, fx_rate_status: final}
+      - input: ref('silver_transaction_events')
+        rows: []
+    expect:
+      rows:
+        - {customer_id: C1, transaction_date: "2026-10-05", transaction_count: 4, settled_count: 2, in_flight_count: 1, failed_count: 1, accounts_used: 2, settled_credit_myr: 100.00, settled_debit_myr: 30.00, settled_net_myr: 70.00, settled_gross_myr: 130.00, in_flight_myr: 50.00, failed_myr: 20.00, has_provisional_fx: true}
+
+  - name: reversal_must_follow_settlement_and_a7_flags_a_currency_mismatch
+    description: SETTLED then REVERSED is valid, FAILED then REVERSED is A9, and a USD label on a MYR account is A7 and is converted at the account's MYR rate, not the USD rate.
+    model: silver_transactions
+    overrides:
+      macros: {is_incremental: false}
+    given:
+      - input: ref('silver_transaction_events')
+        rows:
+          - {event_id: r1, transaction_id: REV_OK, account_id: A1, transaction_dt: "2026-10-05 10:00:00+08", status: OPEN, transaction_type: DEBIT, amount: 40, currency: MYR, created_dt: "2026-10-05 10:00:00+08", ingestion_ts: "2026-10-05 11:00:00+08", dq_status: valid}
+          - {event_id: r2, transaction_id: REV_OK, account_id: A1, transaction_dt: "2026-10-05 10:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 40, currency: MYR, created_dt: "2026-10-05 10:10:00+08", ingestion_ts: "2026-10-05 11:00:00+08", dq_status: valid}
+          - {event_id: r3, transaction_id: REV_OK, account_id: A1, transaction_dt: "2026-10-05 10:00:00+08", status: REVERSED, transaction_type: DEBIT, amount: 40, currency: MYR, created_dt: "2026-10-07 09:00:00+08", ingestion_ts: "2026-10-07 10:00:00+08", dq_status: valid}
+          - {event_id: f1, transaction_id: REV_BAD, account_id: A1, transaction_dt: "2026-10-05 11:00:00+08", status: FAILED, transaction_type: DEBIT, amount: 15, currency: MYR, created_dt: "2026-10-05 11:10:00+08", ingestion_ts: "2026-10-05 12:00:00+08", dq_status: valid}
+          - {event_id: f2, transaction_id: REV_BAD, account_id: A1, transaction_dt: "2026-10-05 11:00:00+08", status: REVERSED, transaction_type: DEBIT, amount: 15, currency: MYR, created_dt: "2026-10-06 11:00:00+08", ingestion_ts: "2026-10-06 12:00:00+08", dq_status: valid}
+          - {event_id: m1, transaction_id: MISMATCH, account_id: A1, transaction_dt: "2026-10-05 12:00:00+08", status: SETTLED, transaction_type: CREDIT, amount: 10, currency: USD, created_dt: "2026-10-05 12:10:00+08", ingestion_ts: "2026-10-05 13:00:00+08", dq_status: valid}
+      - input: ref('silver_fx_rates_daily')
+        rows:
+          - {currency_code: MYR, rate_date: "2026-10-05", fx_rate: 1.00000000, fx_rate_status: final}
+          - {currency_code: USD, rate_date: "2026-10-05", fx_rate: 4.20000000, fx_rate_status: final}
+      - input: ref('silver_accounts_history')
+        rows:
+          - {account_id: A1, currency: MYR, account_status: ACTIVE, dq_status: valid, valid_from_dt: "2026-01-01 00:00:00+08"}
+    expect:
+      rows:
+        - {transaction_id: REV_OK, current_status: REVERSED, settled_dt: "2026-10-05 10:10:00+08", reversed_dt: "2026-10-07 09:00:00+08", is_reversal_of_settled: true, amount_myr: 40.00, currency: MYR, reported_currency: MYR, has_invalid_transition: false, has_currency_mismatch: false, dq_status: valid}
+        - {transaction_id: REV_BAD, current_status: REVERSED, settled_dt: null, reversed_dt: "2026-10-06 11:00:00+08", is_reversal_of_settled: false, amount_myr: 15.00, currency: MYR, reported_currency: MYR, has_invalid_transition: true, has_currency_mismatch: false, dq_status: flagged}
+        - {transaction_id: MISMATCH, current_status: SETTLED, settled_dt: "2026-10-05 12:10:00+08", reversed_dt: null, is_reversal_of_settled: false, amount_myr: 10.00, currency: MYR, reported_currency: USD, has_invalid_transition: false, has_currency_mismatch: true, dq_status: flagged}
+
+  - name: a_reversal_moves_money_only_when_it_reverses_a_settled_state
+    description: >-
+      SETTLED, FAILED, REVERSED had settled once, but the reversal follows a failure (A9), so it
+      is not a reversal of a settled state. SETTLED, REVERSED, SETTLED, REVERSED is reversed
+      again, and the reversal date is the newest one.
+    model: silver_transactions
+    overrides:
+      macros: {is_incremental: false}
+    given:
+      - input: ref('silver_transaction_events')
+        rows:
+          - {event_id: a1, transaction_id: AFTER_FAIL, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 100, currency: MYR, created_dt: "2026-01-02 10:10:00+08", ingestion_ts: "2026-01-02 11:00:00+08", dq_status: valid}
+          - {event_id: a2, transaction_id: AFTER_FAIL, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: FAILED, transaction_type: DEBIT, amount: 100, currency: MYR, created_dt: "2026-01-02 12:00:00+08", ingestion_ts: "2026-01-02 13:00:00+08", dq_status: valid}
+          - {event_id: a3, transaction_id: AFTER_FAIL, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: REVERSED, transaction_type: DEBIT, amount: 100, currency: MYR, created_dt: "2026-01-03 09:00:00+08", ingestion_ts: "2026-01-03 10:00:00+08", dq_status: valid}
+          - {event_id: b1, transaction_id: TWICE, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 50, currency: MYR, created_dt: "2026-01-02 10:10:00+08", ingestion_ts: "2026-01-02 11:00:00+08", dq_status: valid}
+          - {event_id: b2, transaction_id: TWICE, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: REVERSED, transaction_type: DEBIT, amount: 50, currency: MYR, created_dt: "2026-01-03 09:00:00+08", ingestion_ts: "2026-01-03 10:00:00+08", dq_status: valid}
+          - {event_id: b3, transaction_id: TWICE, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 50, currency: MYR, created_dt: "2026-01-04 09:00:00+08", ingestion_ts: "2026-01-04 10:00:00+08", dq_status: valid}
+          - {event_id: b4, transaction_id: TWICE, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: REVERSED, transaction_type: DEBIT, amount: 50, currency: MYR, created_dt: "2026-01-05 09:00:00+08", ingestion_ts: "2026-01-05 10:00:00+08", dq_status: valid}
+      - input: ref('silver_fx_rates_daily')
+        rows:
+          - {currency_code: MYR, rate_date: "2026-01-02", fx_rate: 1.00000000, fx_rate_status: final}
+      - input: ref('silver_accounts_history')
+        rows:
+          - {account_id: A1, currency: MYR, account_status: ACTIVE, dq_status: valid, valid_from_dt: "2025-01-01 00:00:00+08"}
+    expect:
+      rows:
+        - {transaction_id: AFTER_FAIL, current_status: REVERSED, is_reversal_of_settled: false, has_invalid_transition: true, reversed_dt: "2026-01-03 09:00:00+08"}
+        - {transaction_id: TWICE, current_status: REVERSED, is_reversal_of_settled: true, has_invalid_transition: true, reversed_dt: "2026-01-05 09:00:00+08"}
+
+  - name: a_vanished_rate_or_back_dated_account_change_recalculates_a_transaction
+    description: >-
+      Incremental run with no new events. T1's SGD rate is no longer in the rates, so T1 is
+      recalculated with no rate, and the missing-amount test can stop the run. T2's account
+      version on its date is now CLOSED, so T2 is recalculated and flagged A13.
+    model: silver_transactions
+    overrides:
+      macros: {is_incremental: true}
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select 'T1' as transaction_id, 'A1' as account_id, timestamptz '2026-01-05 10:00:00+08' as transaction_dt,
+                 date '2026-01-05' as transaction_date, 'SGD' as currency, 'SGD' as reported_currency,
+                 cast(3.25 as decimal(18, 8)) as fx_rate, 'final' as fx_rate_status, false as is_on_closed_account,
+                 false as has_currency_mismatch, timestamptz '2026-01-05 12:00:00+08' as last_event_updated_ts,
+                 date '2026-01-05' as fx_source_rate_date
+          union all
+          select 'T2', 'A2', timestamptz '2026-01-05 11:00:00+08', date '2026-01-05', 'MYR', 'MYR',
+                 cast(1 as decimal(18, 8)), 'final', false, false, timestamptz '2026-01-05 12:00:00+08',
+                 date '2026-01-05'
+      - input: ref('silver_transaction_events')
+        rows:
+          - {event_id: e1, transaction_id: T1, account_id: A1, transaction_dt: "2026-01-05 10:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 100, currency: SGD, created_dt: "2026-01-05 10:10:00+08", ingestion_ts: "2026-01-05 11:00:00+08", updated_ts: "2026-01-05 12:00:00+08", dq_status: valid}
+          - {event_id: e2, transaction_id: T2, account_id: A2, transaction_dt: "2026-01-05 11:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 20, currency: MYR, created_dt: "2026-01-05 11:10:00+08", ingestion_ts: "2026-01-05 11:30:00+08", updated_ts: "2026-01-05 12:00:00+08", dq_status: valid}
+      - input: ref('silver_fx_rates_daily')
+        rows:
+          - {currency_code: MYR, rate_date: "2026-01-05", fx_rate: 1.00000000, fx_rate_status: final, source_rate_date: "2026-01-05"}
+      - input: ref('silver_accounts_history')
+        rows:
+          - {account_id: A1, currency: SGD, account_status: ACTIVE, dq_status: valid, valid_from_dt: "2025-01-01 00:00:00+08"}
+          - {account_id: A2, currency: MYR, account_status: CLOSED, dq_status: valid, valid_from_dt: "2025-01-01 00:00:00+08"}
+    expect:
+      rows:
+        - {transaction_id: T1, fx_rate: null, amount_myr: null, is_on_closed_account: false, dq_status: valid}
+        - {transaction_id: T2, fx_rate: 1.00000000, amount_myr: 20.00, is_on_closed_account: true, dq_status: flagged}
+
+  - name: fact_books_a_reversal_date_only_for_reversed_transactions
+    description: Only a settled transaction that is now REVERSED gets a reversal date, a reversal after a failure (A9) moves no money, and the original amount falls back to the account amount.
+    model: fact_transaction
+    overrides:
+      macros: {is_incremental: false}
+    given:
+      - input: ref('silver_transactions')
+        rows:
+          - {transaction_id: REVERSED_ONE, account_id: A1, transaction_dt: "2026-10-05 10:00:00+08", transaction_date: "2026-10-05", current_status: REVERSED, settled_dt: "2026-10-05 10:10:00+08", reversed_dt: "2026-10-07 01:00:00+08", is_reversal_of_settled: true, transaction_type: DEBIT, amount: 40.00, currency: MYR, amount_myr: 40.00}
+          - {transaction_id: SETTLED_FAILED_REVERSED, account_id: A1, transaction_dt: "2026-10-05 14:00:00+08", transaction_date: "2026-10-05", current_status: REVERSED, settled_dt: "2026-10-05 14:10:00+08", reversed_dt: "2026-10-06 09:00:00+08", is_reversal_of_settled: false, transaction_type: DEBIT, amount: 100.00, currency: MYR, amount_myr: 100.00}
+          - {transaction_id: OUT_OF_ORDER, account_id: A1, transaction_dt: "2026-10-05 11:00:00+08", transaction_date: "2026-10-05", current_status: SETTLED, settled_dt: "2026-10-05 11:40:00+08", reversed_dt: "2026-10-05 11:30:00+08", transaction_type: DEBIT, amount: 15.00, currency: MYR, amount_myr: 15.00}
+          - {transaction_id: CARD_ABROAD, account_id: A1, transaction_dt: "2026-10-05 12:00:00+08", transaction_date: "2026-10-05", current_status: SETTLED, settled_dt: "2026-10-05 12:10:00+08", transaction_type: DEBIT, amount: 68.00, currency: MYR, original_amount: 20.00, original_currency: SGD, amount_myr: 68.00}
+          - {transaction_id: REVERSED_AFTER_FAILURE, account_id: A1, transaction_dt: "2026-10-05 13:00:00+08", transaction_date: "2026-10-05", current_status: REVERSED, reversed_dt: "2026-10-06 09:00:00+08", transaction_type: DEBIT, amount: 25.00, currency: MYR, amount_myr: 25.00}
+      - input: ref('dim_account')
+        rows:
+          - {account_key: ACC_V1, account_id: A1, customer_id: C1, valid_from_dt: "2026-01-01 00:00:00+08"}
+      - input: ref('dim_customer')
+        rows:
+          - {customer_key: CUST_V1, customer_id: C1, valid_from_dt: "2026-01-01 00:00:00+08"}
+    expect:
+      rows:
+        - {transaction_id: REVERSED_ONE, is_settled: true, is_reversed: true, reversal_date: "2026-10-07", reversal_date_key: 20261007, original_amount: 40.00, original_currency: MYR, is_cross_currency: false}
+        - {transaction_id: OUT_OF_ORDER, is_settled: true, is_reversed: false, reversal_date: null, reversal_date_key: null, original_amount: 15.00, original_currency: MYR, is_cross_currency: false}
+        - {transaction_id: CARD_ABROAD, is_settled: true, is_reversed: false, reversal_date: null, reversal_date_key: null, original_amount: 20.00, original_currency: SGD, is_cross_currency: true}
+        - {transaction_id: REVERSED_AFTER_FAILURE, is_settled: false, is_reversed: false, reversal_date: null, reversal_date_key: null, original_amount: 25.00, original_currency: MYR, is_cross_currency: false}
+        - {transaction_id: SETTLED_FAILED_REVERSED, is_settled: false, is_reversed: false, reversal_date: null, reversal_date_key: null, original_amount: 100.00, original_currency: MYR, is_cross_currency: false}
+
+  - name: reversal_is_booked_on_its_own_day
+    description: The original day keeps its settlement, and the reversal day carries the opposite amount, even with no other activity.
+    model: mart_customer_daily_totals
+    overrides:
+      macros: {is_incremental: false}
+    given:
+      - input: ref('fact_transaction')
+        rows:
+          - {transaction_id: T1, customer_id: C1, account_id: A1, transaction_date: "2026-10-05", is_settled: true, is_reversed: true, reversed_dt: "2026-10-07 09:00:00+08", reversal_date: "2026-10-07", is_in_flight: false, is_failed: false, transaction_type: DEBIT, amount_myr: 40.00, signed_amount_myr: -40.00, fx_rate_status: final}
+          - {transaction_id: T2, customer_id: C1, account_id: A1, transaction_date: "2026-10-05", is_settled: true, is_reversed: false, is_in_flight: false, is_failed: false, transaction_type: CREDIT, amount_myr: 100.00, signed_amount_myr: 100.00, fx_rate_status: final}
+      - input: ref('silver_transaction_events')
+        rows: []
+    expect:
+      rows:
+        - {customer_id: C1, transaction_date: "2026-10-05", transaction_count: 2, settled_count: 2, settled_net_myr: 60.00, reversed_count: 0, reversed_myr: 0.00, reversal_net_myr: 0.00, booked_net_myr: 60.00}
+        - {customer_id: C1, transaction_date: "2026-10-07", transaction_count: 0, settled_count: 0, settled_net_myr: 0.00, reversed_count: 1, reversed_myr: 40.00, reversal_net_myr: 40.00, booked_net_myr: 40.00}
+
+  - name: an_undone_reversal_is_removed_from_its_booking_day
+    description: When a transaction is no longer REVERSED, the day its reversal was booked is recalculated, and kept with zeros when nothing else happened that day.
+    model: mart_customer_daily_totals
+    overrides:
+      macros: {is_incremental: true}
+    given:
+      # The mart already holds the reversal day from an earlier run.
+      - input: this
+        format: sql
+        rows: |
+          select 'C1' as customer_id, date '2026-10-07' as transaction_date,
+                 timestamptz '2026-10-07 12:00:00+08' as updated_ts
+      - input: ref('fact_transaction')
+        rows:
+          - {transaction_id: T1, customer_id: C1, account_id: A1, transaction_date: "2026-10-05", reversed_dt: "2026-10-07 09:00:00+08", is_settled: true, is_reversed: false, is_in_flight: false, is_failed: false, transaction_type: DEBIT, amount_myr: 40.00, signed_amount_myr: -40.00, fx_rate_status: final, updated_ts: "2026-10-08 12:00:00+08"}
+      - input: ref('silver_transaction_events')
+        rows: []
+    expect:
+      rows:
+        - {customer_id: C1, transaction_date: "2026-10-05", transaction_count: 1, settled_net_myr: -40.00, reversed_count: 0, reversed_myr: 0.00, reversal_net_myr: 0.00, booked_net_myr: -40.00, updated_ts: "2026-10-08 12:00:00+08"}
+        - {customer_id: C1, transaction_date: "2026-10-07", transaction_count: 0, settled_net_myr: 0.00, reversed_count: 0, reversed_myr: 0.00, reversal_net_myr: 0.00, booked_net_myr: 0.00, updated_ts: "2026-10-08 12:00:00+08"}
+
+  - name: an_undone_reversal_republishes_a_day_with_other_activity
+    description: >-
+      The reversal day also holds an older credit that did not change. The day is recalculated
+      without the reversal and takes the time of the change that caused it, so publish sends it.
+    model: mart_customer_daily_totals
+    overrides:
+      macros: {is_incremental: true}
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select 'C1' as customer_id, date '2026-10-07' as transaction_date,
+                 timestamptz '2026-10-07 12:00:00+08' as updated_ts
+      - input: ref('fact_transaction')
+        rows:
+          - {transaction_id: T1, customer_id: C1, account_id: A1, transaction_date: "2026-10-05", reversed_dt: "2026-10-07 09:00:00+08", is_settled: true, is_reversed: false, is_in_flight: false, is_failed: false, transaction_type: DEBIT, amount_myr: 100.00, signed_amount_myr: -100.00, fx_rate_status: final, updated_ts: "2026-10-08 12:00:00+08"}
+          - {transaction_id: T2, customer_id: C1, account_id: A1, transaction_date: "2026-10-07", is_settled: true, is_reversed: false, is_in_flight: false, is_failed: false, transaction_type: CREDIT, amount_myr: 40.00, signed_amount_myr: 40.00, fx_rate_status: final, updated_ts: "2026-10-07 12:00:00+08"}
+      - input: ref('silver_transaction_events')
+        rows: []
+    expect:
+      rows:
+        - {customer_id: C1, transaction_date: "2026-10-05", transaction_count: 1, settled_net_myr: -100.00, reversed_count: 0, reversal_net_myr: 0.00, booked_net_myr: -100.00, updated_ts: "2026-10-08 12:00:00+08"}
+        - {customer_id: C1, transaction_date: "2026-10-07", transaction_count: 1, settled_net_myr: 40.00, reversed_count: 0, reversal_net_myr: 0.00, booked_net_myr: 40.00, updated_ts: "2026-10-08 12:00:00+08"}
+
+  - name: a_transaction_moved_to_another_day_leaves_no_total_behind
+    description: >-
+      A correction moves T1 from 5 to 6 October. Its events still show the old date, so
+      5 October is recalculated and kept with zeros instead of keeping T1's old amount.
+    model: mart_customer_daily_totals
+    overrides:
+      macros: {is_incremental: true}
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select 'C1' as customer_id, date '2026-10-05' as transaction_date,
+                 timestamptz '2026-10-05 12:00:00+08' as updated_ts
+      - input: ref('fact_transaction')
+        rows:
+          - {transaction_id: T1, customer_id: C1, account_id: A1, transaction_date: "2026-10-06", is_settled: true, is_reversed: false, is_in_flight: false, is_failed: false, transaction_type: DEBIT, amount_myr: 30.00, signed_amount_myr: -30.00, fx_rate_status: final, updated_ts: "2026-10-08 12:00:00+08"}
+      - input: ref('silver_transaction_events')
+        rows:
+          - {event_id: e1, transaction_id: T1, account_id: A1, transaction_dt: "2026-10-05 23:50:00+08"}
+          - {event_id: e2, transaction_id: T1, account_id: A1, transaction_dt: "2026-10-06 00:10:00+08"}
+    expect:
+      rows:
+        - {customer_id: C1, transaction_date: "2026-10-05", transaction_count: 0, settled_net_myr: 0.00, booked_net_myr: 0.00, updated_ts: "2026-10-08 12:00:00+08"}
+        - {customer_id: C1, transaction_date: "2026-10-06", transaction_count: 1, settled_net_myr: -30.00, booked_net_myr: -30.00, updated_ts: "2026-10-08 12:00:00+08"}
+
+  - name: a_refund_leaves_the_former_owners_day_when_the_owner_changes
+    description: >-
+      T1 was C1's debit on 2 January, reversed on 3 January. A correction moves it to C2's
+      account on 4 January. C1's 3 January is recalculated, so the refund leaves it and only
+      C1's other debit of 25 remains.
+    model: mart_customer_daily_totals
+    overrides:
+      macros: {is_incremental: true}
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select 'C1' as customer_id, date '2026-01-03' as transaction_date,
+                 timestamptz '2026-01-03 12:00:00+08' as updated_ts
+      - input: ref('fact_transaction')
+        rows:
+          - {transaction_id: T1, customer_id: C2, account_id: A2, transaction_date: "2026-01-04", reversed_dt: "2026-01-05 09:00:00+08", reversal_date: "2026-01-05", is_settled: true, is_reversed: true, is_in_flight: false, is_failed: false, transaction_type: DEBIT, amount_myr: 100.00, signed_amount_myr: -100.00, fx_rate_status: final, updated_ts: "2026-01-06 12:00:00+08"}
+          - {transaction_id: T2, customer_id: C1, account_id: A1, transaction_date: "2026-01-03", is_settled: true, is_reversed: false, is_in_flight: false, is_failed: false, transaction_type: DEBIT, amount_myr: 25.00, signed_amount_myr: -25.00, fx_rate_status: final, updated_ts: "2026-01-03 12:00:00+08"}
+      - input: ref('silver_transaction_events')
+        rows:
+          - {event_id: e1, transaction_id: T1, account_id: A1, status: SETTLED, transaction_dt: "2026-01-02 10:00:00+08", created_dt: "2026-01-02 10:10:00+08"}
+          - {event_id: e2, transaction_id: T1, account_id: A1, status: REVERSED, transaction_dt: "2026-01-02 10:00:00+08", created_dt: "2026-01-03 09:00:00+08"}
+          - {event_id: e3, transaction_id: T1, account_id: A2, status: SETTLED, transaction_dt: "2026-01-04 10:00:00+08", created_dt: "2026-01-04 10:10:00+08"}
+          - {event_id: e4, transaction_id: T1, account_id: A2, status: REVERSED, transaction_dt: "2026-01-04 10:00:00+08", created_dt: "2026-01-05 09:00:00+08"}
+    expect:
+      rows:
+        - {customer_id: C1, transaction_date: "2026-01-03", transaction_count: 1, settled_net_myr: -25.00, reversal_net_myr: 0.00, booked_net_myr: -25.00}
+        - {customer_id: C2, transaction_date: "2026-01-04", transaction_count: 1, settled_net_myr: -100.00, reversal_net_myr: 0.00, booked_net_myr: -100.00}
+        - {customer_id: C2, transaction_date: "2026-01-05", transaction_count: 0, settled_net_myr: 0.00, reversal_net_myr: 100.00, booked_net_myr: 100.00}
+
+  - name: a_back_dated_profile_change_re_keys_an_existing_fact
+    description: >-
+      A customer version valid from 1 October arrives after T1 (5 October) was built. T1 has
+      no new events, but it is rebuilt so it points to the version true on 5 October.
+    model: fact_transaction
+    overrides:
+      macros: {is_incremental: true}
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select 'T1' as transaction_id, 'A1' as account_id, timestamptz '2026-10-05 10:00:00+08' as transaction_dt,
+                 'ACC_V1' as account_key, 'CUST_V1' as customer_key, timestamptz '2026-10-06 12:00:00+08' as updated_ts
+          union all
+          select 'T2', 'A1', timestamptz '2026-09-20 10:00:00+08', 'ACC_V1', 'CUST_V1', timestamptz '2026-10-06 12:00:00+08'
+      - input: ref('silver_transactions')
+        rows:
+          - {transaction_id: T1, account_id: A1, transaction_dt: "2026-10-05 10:00:00+08", transaction_date: "2026-10-05", current_status: SETTLED, settled_dt: "2026-10-05 10:10:00+08", transaction_type: DEBIT, amount_myr: 30.00, updated_ts: "2026-10-05 12:00:00+08"}
+          - {transaction_id: T2, account_id: A1, transaction_dt: "2026-09-20 10:00:00+08", transaction_date: "2026-09-20", current_status: SETTLED, settled_dt: "2026-09-20 10:10:00+08", transaction_type: DEBIT, amount_myr: 10.00, updated_ts: "2026-09-20 12:00:00+08"}
+      - input: ref('dim_account')
+        rows:
+          - {account_key: ACC_V1, account_id: A1, customer_id: C1, valid_from_dt: "2026-01-01 00:00:00+08"}
+      - input: ref('dim_customer')
+        rows:
+          - {customer_key: CUST_V1, customer_id: C1, valid_from_dt: "2026-01-01 00:00:00+08", valid_to_dt: "2026-10-01 00:00:00+08"}
+          - {customer_key: CUST_V2, customer_id: C1, valid_from_dt: "2026-10-01 00:00:00+08"}
+    expect:
+      rows:
+        - {transaction_id: T1, customer_key: CUST_V2, account_key: ACC_V1}
+
+  - name: a_repeated_reversal_keeps_the_original_reversal_day
+    description: >-
+      T1 settled on 2 January and was reversed on 3 January. A second REVERSED event with a
+      new event ID arrives on 4 January, with no settlement in between. The reversal stays on
+      3 January, and the repeat is flagged A10. UNDONE was reversed on 3 January and settled
+      again on 4 January: it is SETTLED, and reversed_dt keeps 3 January for the mart.
+    model: silver_transactions
+    overrides:
+      macros: {is_incremental: false}
+    given:
+      - input: ref('silver_transaction_events')
+        rows:
+          - {event_id: e1, transaction_id: T1, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 100, currency: MYR, created_dt: "2026-01-02 10:10:00+08", ingestion_ts: "2026-01-02 11:00:00+08", dq_status: valid}
+          - {event_id: e2, transaction_id: T1, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: REVERSED, transaction_type: DEBIT, amount: 100, currency: MYR, created_dt: "2026-01-03 09:00:00+08", ingestion_ts: "2026-01-03 10:00:00+08", dq_status: valid}
+          - {event_id: e3, transaction_id: T1, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: REVERSED, transaction_type: DEBIT, amount: 100, currency: MYR, created_dt: "2026-01-04 09:00:00+08", ingestion_ts: "2026-01-04 10:00:00+08", dq_status: valid}
+          - {event_id: u1, transaction_id: UNDONE, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 40, currency: MYR, created_dt: "2026-01-02 10:10:00+08", ingestion_ts: "2026-01-02 11:00:00+08", dq_status: valid}
+          - {event_id: u2, transaction_id: UNDONE, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: REVERSED, transaction_type: DEBIT, amount: 40, currency: MYR, created_dt: "2026-01-03 09:00:00+08", ingestion_ts: "2026-01-03 10:00:00+08", dq_status: valid}
+          - {event_id: u3, transaction_id: UNDONE, account_id: A1, transaction_dt: "2026-01-02 10:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 40, currency: MYR, created_dt: "2026-01-04 09:00:00+08", ingestion_ts: "2026-01-04 10:00:00+08", dq_status: valid}
+      - input: ref('silver_fx_rates_daily')
+        rows:
+          - {currency_code: MYR, rate_date: "2026-01-02", fx_rate: 1.00000000, fx_rate_status: final}
+      - input: ref('silver_accounts_history')
+        rows:
+          - {account_id: A1, currency: MYR, account_status: ACTIVE, dq_status: valid, valid_from_dt: "2025-01-01 00:00:00+08"}
+    expect:
+      rows:
+        - {transaction_id: T1, current_status: REVERSED, is_reversal_of_settled: true, reversed_dt: "2026-01-03 09:00:00+08", has_duplicate_status: true, has_invalid_transition: false}
+        - {transaction_id: UNDONE, current_status: SETTLED, is_reversal_of_settled: false, reversed_dt: "2026-01-03 09:00:00+08", has_duplicate_status: true, has_invalid_transition: true}
+
+  - name: a_rate_from_another_day_recalculates_a_transaction
+    description: >-
+      Incremental run with no new events. T1 on 6 January used 5 January's USD rate of 4.10.
+      A 6 January quote arrives at the same rate, so T1 is recalculated and its rate source
+      date becomes 6 January.
+    model: silver_transactions
+    overrides:
+      macros: {is_incremental: true}
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select 'T1' as transaction_id, 'A1' as account_id, timestamptz '2026-01-06 10:00:00+08' as transaction_dt,
+                 date '2026-01-06' as transaction_date, 'USD' as currency, 'USD' as reported_currency,
+                 cast(4.10 as decimal(18, 8)) as fx_rate, 'final' as fx_rate_status,
+                 date '2026-01-05' as fx_source_rate_date, false as is_on_closed_account,
+                 false as has_currency_mismatch, timestamptz '2026-01-06 12:00:00+08' as last_event_updated_ts
+      - input: ref('silver_transaction_events')
+        rows:
+          - {event_id: e1, transaction_id: T1, account_id: A1, transaction_dt: "2026-01-06 10:00:00+08", status: SETTLED, transaction_type: DEBIT, amount: 100, currency: USD, created_dt: "2026-01-06 10:10:00+08", ingestion_ts: "2026-01-06 11:00:00+08", updated_ts: "2026-01-06 12:00:00+08", dq_status: valid}
+      - input: ref('silver_fx_rates_daily')
+        rows:
+          - {currency_code: USD, rate_date: "2026-01-06", fx_rate: 4.10000000, fx_rate_status: final, source_rate_date: "2026-01-06"}
+      - input: ref('silver_accounts_history')
+        rows:
+          - {account_id: A1, currency: USD, account_status: ACTIVE, dq_status: valid, valid_from_dt: "2025-01-01 00:00:00+08"}
+    expect:
+      rows:
+        - {transaction_id: T1, fx_rate: 4.10000000, fx_source_rate_date: "2026-01-06", amount_myr: 410.00}
+
+  - name: an_owner_correction_on_the_same_account_clears_the_former_owners_days
+    description: >-
+      Account A1 is corrected from C1 to C2 with the same effective time, so the fact moves
+      T1 (a debit on 2 January, reversed on 3 January) to C2. Both days are recalculated
+      whole, so C1's rows are overwritten with zeros and C2 gets the debit and the refund.
+    model: mart_customer_daily_totals
+    overrides:
+      macros: {is_incremental: true}
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select 'C1' as customer_id, date '2026-01-02' as transaction_date,
+                 timestamptz '2026-01-03 12:00:00+08' as updated_ts
+          union all
+          select 'C1', date '2026-01-03', timestamptz '2026-01-03 12:00:00+08'
+      - input: ref('fact_transaction')
+        rows:
+          - {transaction_id: T1, customer_id: C2, account_id: A1, transaction_date: "2026-01-02", reversed_dt: "2026-01-03 09:00:00+08", reversal_date: "2026-01-03", is_settled: true, is_reversed: true, is_in_flight: false, is_failed: false, transaction_type: DEBIT, amount_myr: 100.00, signed_amount_myr: -100.00, fx_rate_status: final, updated_ts: "2026-01-06 12:00:00+08"}
+      - input: ref('silver_transaction_events')
+        rows:
+          - {event_id: e1, transaction_id: T1, account_id: A1, status: SETTLED, transaction_dt: "2026-01-02 10:00:00+08", created_dt: "2026-01-02 10:10:00+08"}
+          - {event_id: e2, transaction_id: T1, account_id: A1, status: REVERSED, transaction_dt: "2026-01-02 10:00:00+08", created_dt: "2026-01-03 09:00:00+08"}
+    expect:
+      rows:
+        - {customer_id: C1, transaction_date: "2026-01-02", transaction_count: 0, settled_net_myr: 0.00, settled_gross_myr: 0.00, reversal_net_myr: 0.00, booked_net_myr: 0.00, updated_ts: "2026-01-06 12:00:00+08"}
+        - {customer_id: C1, transaction_date: "2026-01-03", transaction_count: 0, settled_net_myr: 0.00, settled_gross_myr: 0.00, reversal_net_myr: 0.00, booked_net_myr: 0.00, updated_ts: "2026-01-06 12:00:00+08"}
+        - {customer_id: C2, transaction_date: "2026-01-02", transaction_count: 1, settled_net_myr: -100.00, settled_gross_myr: 100.00, reversal_net_myr: 0.00, booked_net_myr: -100.00, updated_ts: "2026-01-06 12:00:00+08"}
+        - {customer_id: C2, transaction_date: "2026-01-03", transaction_count: 0, settled_net_myr: 0.00, settled_gross_myr: 0.00, reversal_net_myr: 100.00, booked_net_myr: 100.00, updated_ts: "2026-01-06 12:00:00+08"}

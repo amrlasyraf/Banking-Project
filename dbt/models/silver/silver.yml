@@ -1,0 +1,131 @@
+# Tests and descriptions for silver. Descriptions appear in the dbt docs site.
+# severity error stops the run. severity warn reports the problem and continues.
+version: 2
+
+models:
+  - name: silver_transaction_events
+    description: Every status event received, typed and checked. Grain is one row per event_id.
+    columns:
+      - name: event_id
+        description: Unique ID of the status event.
+        data_tests: [unique, not_null]
+      - name: dq_status
+        description: valid, flagged (kept and counted) or rejected (kept here, never used downstream).
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [valid, flagged, rejected]
+      - name: dq_issues
+        description: Comma-separated check codes that applied to this row.
+
+  - name: silver_transactions
+    description: Latest state of each transaction with its MYR value. Grain is one row per transaction_id.
+    columns:
+      - name: transaction_id
+        description: Business ID of the transaction.
+        data_tests: [unique, not_null]
+      - name: account_id
+        description: Account the transaction belongs to. A3 checks that it exists.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('silver_accounts_history')
+                field: account_id
+      - name: transaction_dt
+        description: When the transaction happened at the source.
+        data_tests: [not_null]
+      - name: transaction_date
+        description: Calendar date of transaction_dt in Malaysia time.
+        data_tests: [not_null]
+      - name: current_status
+        description: Status of the event with the latest created_dt, then latest ingestion_ts.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: "{{ var('accepted_statuses') }}"
+      - name: currency
+        description: Currency of amount, which is always the account's currency (source contract).
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: "{{ var('accepted_currencies') }}"
+      - name: reported_currency
+        description: Currency label on the event, as received. A7 flags it when it differs from the account's currency.
+      - name: original_currency
+        description: Currency the customer paid in, set only when it differs from the account's, for example a card spend abroad.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: "{{ var('accepted_currencies') }}"
+      - name: original_amount
+        description: Amount the customer paid, in original_currency. Set together with original_currency (A15).
+      - name: settled_dt
+        description: When the transaction settled. Kept after a reversal.
+      - name: reversed_dt
+        description: >-
+          When the reversal was booked: the first REVERSED event after the last settlement, so
+          a repeated REVERSED (A10) keeps the original day. Kept after a reversal is undone (the
+          newest REVERSED event), so its booking day can be recalculated.
+      - name: is_reversal_of_settled
+        description: True when the latest status is REVERSED and the state it reverses is SETTLED. Only then does a reversal move money (A9).
+      - name: fx_rate
+        description: MYR value of one unit of the currency on transaction_date.
+      - name: fx_rate_status
+        description: final, or provisional while a later BNM rate could still replace it.
+      - name: amount_myr
+        description: amount multiplied by fx_rate, rounded to 2 decimal places.
+
+  - name: silver_customers_history
+    description: Every version of each customer with its validity period (SCD Type 2).
+    columns:
+      - name: customer_version_id
+        description: Unique ID of one customer version.
+        data_tests: [unique, not_null]
+      - name: valid_from_dt
+        description: Start of the period this version was true.
+      - name: valid_to_dt
+        description: End of the period, empty for the current version.
+      - name: is_current
+        description: True for the customer's latest version.
+
+  - name: silver_accounts_history
+    description: Every version of each account with its validity period (SCD Type 2).
+    columns:
+      - name: account_version_id
+        description: Unique ID of one account version.
+        data_tests: [unique, not_null]
+      - name: customer_id
+        description: Owner of the account. B4 checks that the customer exists.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('silver_customers_history')
+                field: customer_id
+              config:
+                where: "dq_status <> 'rejected'"
+
+  - name: silver_fx_rates_daily
+    description: One MYR rate per currency for every calendar day, forward-filled over days BNM does not publish.
+    columns:
+      - name: currency_code
+        data_tests: [not_null]
+      - name: rate_date
+        data_tests: [not_null]
+      - name: fx_rate
+        description: MYR value of one unit of the currency, already adjusted for BNM's quoting unit.
+        data_tests: [not_null]
+      - name: fx_rate_status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [final, provisional]
+      - name: days_stale
+        description: Days since the BNM rate in use was published.
+
+  - name: silver_dq_batch_summary
+    description: Data-quality scorecard. Grain is one row per loaded core-banking batch.
+    columns:
+      - name: batch_id
+        data_tests: [unique, not_null]

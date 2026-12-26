@@ -1,0 +1,41 @@
+# dbt turns the raw bronze files into tested silver and gold tables.
+# Each .sql file under models/ is one table; dbt works out the build order from ref() and source().
+name: banking_lakehouse
+version: "1.0.0"
+profile: banking_lakehouse
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+
+flags:
+  send_anonymous_usage_stats: false
+
+# Business rules and thresholds live here, so they can change without editing SQL.
+vars:
+  accepted_currencies: ["MYR", "USD", "SGD", "JPY"]
+  accepted_statuses: ["OPEN", "APPROVED", "SETTLED", "FAILED", "REVERSED"]
+  accepted_transaction_types: ["DEBIT", "CREDIT"]
+  accepted_account_types: ["SAVINGS", "CURRENT", "FCY_SAVINGS"]
+  accepted_account_statuses: ["ACTIVE", "DORMANT", "CLOSED"]
+  future_tolerance_minutes: 5     # A11: how far ahead of ingestion a transaction time may be
+  fx_stale_days: 7                # C3: longest a rate may be carried forward
+  fx_outlier_pct: 5               # C4: day-on-day rate move treated as an outlier
+  fx_provisional_max_days: 4      # C5: longest a rate may stay provisional
+  source_lag_warn_hours: 48       # D5: longest expected gap since the newest source event
+  volume_anomaly_pct: 50          # D7: batch size difference from the trailing average
+  as_of_date: null                # Fixes "today" in unit tests. Leave empty in normal runs.
+
+models:
+  banking_lakehouse:
+    # Applies to incremental models only. When a model gains or loses columns, the run stops
+    # instead of changing the existing table. Rows already built would hold nulls in a new
+    # column, so a schema change is released with a rebuild (docs/runbook.md, "Releasing a
+    # model change that adds or removes columns").
+    +on_schema_change: fail
+    silver:
+      +schema: silver
+      +materialized: table
+    gold:
+      +schema: gold
+      +materialized: table

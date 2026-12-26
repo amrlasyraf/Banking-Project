@@ -1,0 +1,19 @@
+# Working folder for the DuckDB build file and dbt output, mounted by the Airflow scheduler
+# (where LocalExecutor runs tasks) and by the dbt docs site.
+# ReadWriteOnce works here because every pod runs on the one minikube node. A cluster with
+# several nodes needs ReadWriteMany storage, or dbt docs published to object storage instead.
+# Kept on uninstall, because losing it means a full dbt rebuild (see docs/runbook.md).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: banking-pipeline-state
+  labels:
+    {{- include "bankingPlatform.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- include "bankingPlatform.storageClass" . | nindent 2 }}
+  resources:
+    requests:
+      storage: {{ .Values.storage.pipelineState }}
